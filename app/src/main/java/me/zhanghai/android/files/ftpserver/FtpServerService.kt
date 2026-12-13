@@ -1,6 +1,7 @@
 /*
  * Copyright (c) 2019 Hai Zhang <dreaming.in.code.zh@gmail.com>
  * All Rights Reserved.
+ * Modified 2026-10-04 for FM Plus Ultra foreground-service timeouts.
  */
 
 package me.zhanghai.android.files.ftpserver
@@ -45,7 +46,13 @@ class FtpServerService : Service() {
 
     override fun onBind(intent: Intent): IBinder? = null
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_NOT_STICKY
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        // Socket teardown stays on the worker; acknowledge Android's deadline immediately.
+        executeStop()
+        stopSelf()
+    }
 
     override fun onDestroy() {
         super.onDestroy()

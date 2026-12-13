@@ -1,6 +1,7 @@
 /*
  * Copyright (c) 2020 Hai Zhang <dreaming.in.code.zh@gmail.com>
  * All Rights Reserved.
+ * Modified 2026-12-13 for FM Plus Ultra.
  * Modified 2026-08-20 for FM Plus Ultra.
  */
 
@@ -8,6 +9,7 @@ package me.zhanghai.android.files.provider.smb.client
 
 import com.hierynomus.mserref.NtStatus
 import com.hierynomus.mssmb2.SMBApiException
+import com.hierynomus.smbj.common.SMBRuntimeException
 import java8.nio.file.AccessDeniedException
 import java8.nio.file.AtomicMoveNotSupportedException
 import java8.nio.file.DirectoryNotEmptyException
@@ -38,6 +40,12 @@ class ClientException : Exception {
             var throwable: Throwable? = this
             while (throwable != null) {
                 if (throwable is IOException || throwable is TimeoutException) {
+                    return true
+                }
+                // SMBJ's async transport uses this exact state error when a connection closes
+                // between isConnected and the next queued write.
+                if (throwable is IllegalStateException &&
+                    throwable.message == "Transport is not connected") {
                     return true
                 }
                 throwable = throwable.cause
@@ -88,4 +96,13 @@ class ClientException : Exception {
                 else -> FileSystemException(file, other, message)
             }
         }.apply { initCause(this@ClientException) }
+}
+
+internal inline fun <T> smbTransportCall(block: () -> T): T = try {
+    block()
+} catch (e: SMBRuntimeException) {
+    throw ClientException(e)
+} catch (e: IllegalStateException) {
+    if (e.message != "Transport is not connected") throw e
+    throw ClientException(e)
 }

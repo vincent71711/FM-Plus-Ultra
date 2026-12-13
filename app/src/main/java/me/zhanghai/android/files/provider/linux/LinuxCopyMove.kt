@@ -1,6 +1,7 @@
 /*
  * Copyright (c) 2018 Hai Zhang <dreaming.in.code.zh@gmail.com>
  * All Rights Reserved.
+ * Modified 2026-12-13 for FM Plus Ultra.
  */
 
 package me.zhanghai.android.files.provider.linux
@@ -111,6 +112,7 @@ internal object LinuxCopyMove {
                     try {
                         Syscall.close(targetFd)
                     } catch (e: SyscallException) {
+                        successful = false
                         throw e.toFileSystemException(target.toString())
                     } finally {
                         if (!successful) {
@@ -255,10 +257,12 @@ internal object LinuxCopyMove {
             if (!copyOptions.replaceExisting) {
                 throw FileAlreadyExistsException(source.toString(), target.toString(), null)
             }
-            try {
-                Syscall.remove(target)
-            } catch (e: SyscallException) {
-                throw e.toFileSystemException(target.toString())
+            if (!copyOptions.atomicMove) {
+                try {
+                    Syscall.remove(target)
+                } catch (e: SyscallException) {
+                    throw e.toFileSystemException(target.toString())
+                }
             }
         }
         var renameSuccessful = false

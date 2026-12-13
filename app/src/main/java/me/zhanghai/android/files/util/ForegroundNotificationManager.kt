@@ -1,6 +1,7 @@
 /*
  * Copyright (c) 2020 Hai Zhang <dreaming.in.code.zh@gmail.com>
  * All Rights Reserved.
+ * Modified 2026-10-04 for FM Plus Ultra foreground-service timeouts.
  */
 
 package me.zhanghai.android.files.util
@@ -16,10 +17,12 @@ class ForegroundNotificationManager(private val service: Service) {
     private val notifications = mutableMapOf<Int, Notification>()
 
     private var foregroundId = 0
+    private var stopped = false
 
     @SuppressLint("MissingPermission")
     fun notify(id: Int, notification: Notification) {
         synchronized(notifications) {
+            if (stopped) return
             if (notifications.isEmpty()) {
                 service.startForeground(id, notification)
                 notifications[id] = notification
@@ -32,6 +35,18 @@ class ForegroundNotificationManager(private val service: Service) {
                 }
                 notifications[id] = notification
             }
+        }
+    }
+
+    // Workers may still be unwinding cancellation after the service deadline. Prevent them
+    // from re-entering foreground mode or resurrecting transfer notifications.
+    fun shutdown() {
+        synchronized(notifications) {
+            stopped = true
+            service.stopForegroundCompat(ServiceCompat.STOP_FOREGROUND_REMOVE)
+            notifications.keys.forEach { notificationManager.cancel(it) }
+            notifications.clear()
+            foregroundId = 0
         }
     }
 

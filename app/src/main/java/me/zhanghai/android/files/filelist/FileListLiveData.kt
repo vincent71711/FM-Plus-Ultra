@@ -1,10 +1,13 @@
 /*
  * Copyright (c) 2018 Hai Zhang <dreaming.in.code.zh@gmail.com>
  * All Rights Reserved.
+ * Modified 2026-12-13 for FM Plus Ultra.
  */
 
 package me.zhanghai.android.files.filelist
 
+import android.os.Handler
+import android.os.Looper
 import android.os.AsyncTask
 import java8.nio.file.DirectoryIteratorException
 import java8.nio.file.Path
@@ -24,6 +27,9 @@ import java.util.concurrent.Future
 class FileListLiveData(private val path: Path) : CloseableLiveData<Stateful<List<FileItem>>>() {
     private var future: Future<Unit>? = null
 
+    private var generation = 0L
+    private var closed = false
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val observer: PathObserver
 
     @Volatile
@@ -35,10 +41,12 @@ class FileListLiveData(private val path: Path) : CloseableLiveData<Stateful<List
     }
 
     fun loadValue() {
+        if (closed) return
+        val request = ++generation
         future?.cancel(true)
         value = Loading(value?.value)
         future = (AsyncTask.THREAD_POOL_EXECUTOR as ExecutorService).submit<Unit> {
-            val value = try {
+            val result = try {
                 path.newDirectoryStream().use { directoryStream ->
                     val fileList = mutableListOf<FileItem>()
                     for (path in directoryStream) {
@@ -57,7 +65,10 @@ class FileListLiveData(private val path: Path) : CloseableLiveData<Stateful<List
             } catch (e: Exception) {
                 Failure(valueCompat.value, e)
             }
-            postValue(value)
+            // Network enumeration can finish after cancellation or after a newer refresh.
+            mainHandler.post {
+                if (!closed && request == generation) value = result
+            }
         }
     }
 
@@ -77,6 +88,7 @@ class FileListLiveData(private val path: Path) : CloseableLiveData<Stateful<List
     }
 
     override fun close() {
+        closed = true
         observer.close()
         future?.cancel(true)
     }

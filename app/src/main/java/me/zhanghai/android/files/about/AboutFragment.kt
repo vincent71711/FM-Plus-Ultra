@@ -36,6 +36,10 @@ class AboutFragment : Fragment() {
         activity.setSupportActionBar(binding.toolbar)
         activity.supportActionBar!!.setDisplayHomeAsUpEnabled(true)
         binding.gitHubLayout.setOnClickListener { startActivitySafe(GITHUB_URI.createViewIntent()) }
+        // FM Plus Ultra modification, 2026-10-04: publish the app-specific privacy link.
+        binding.privacyPolicyLayout.setOnClickListener {
+            startActivitySafe(PRIVACY_POLICY_URI.createViewIntent())
+        }
         binding.licensesLayout.setOnClickListener { LicensesDialogFragment.show(this) }
         binding.authorNameLayout.setOnClickListener {
             startActivitySafe(AUTHOR_RESUME_URI.createViewIntent())
@@ -49,6 +53,8 @@ class AboutFragment : Fragment() {
     }
 
     companion object {
+        private val PRIVACY_POLICY_URI =
+            Uri.parse("https://froslabs.com/fm-plus-ultra/privacy/")
         private val GITHUB_URI =
             Uri.parse("https://github.com/vincent71711/FM-Plus-Ultra")
         private val AUTHOR_RESUME_URI = Uri.parse("https://resume.zhanghai.me/")

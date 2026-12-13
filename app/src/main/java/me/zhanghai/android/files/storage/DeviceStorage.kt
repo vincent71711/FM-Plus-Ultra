@@ -1,6 +1,7 @@
 /*
  * Copyright (c) 2020 Hai Zhang <dreaming.in.code.zh@gmail.com>
  * All Rights Reserved.
+ * Modified 2026-10-04 for the FM Plus Ultra internal-storage label.
  */
 
 package me.zhanghai.android.files.storage
@@ -13,7 +14,6 @@ import java8.nio.file.Path
 import java8.nio.file.Paths
 import kotlinx.parcelize.Parcelize
 import me.zhanghai.android.files.R
-import me.zhanghai.android.files.compat.getDescriptionCompat
 import me.zhanghai.android.files.compat.isPrimaryCompat
 import me.zhanghai.android.files.compat.pathCompat
 import me.zhanghai.android.files.util.createIntent
@@ -79,7 +79,7 @@ data class PrimaryStorageVolume(
         get() = R.drawable.sd_card_icon_white_24dp
 
     override fun getDefaultName(context: Context): String =
-        storageVolume.getDescriptionCompat(context)
+        context.getString(R.string.primary_storage_name)
 
     override val linuxPath: String
         get() = storageVolume.pathCompat

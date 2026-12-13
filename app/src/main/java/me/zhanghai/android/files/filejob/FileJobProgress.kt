@@ -2,6 +2,7 @@
  * Copyright (c) 2026 Vincent Frosceno
  *
  * This file is part of the FM Plus Ultra modifications.
+ * Modified 2026-12-13 for FM Plus Ultra.
  */
 
 package me.zhanghai.android.files.filejob
@@ -30,19 +31,36 @@ data class FileJobProgress(
     val operation: String,
     val status: FileJobProgressStatus,
     val title: String = operation,
+    val sourceLocation: String? = null,
+    val targetLocation: String? = null,
     val currentItem: String? = null,
     val target: String? = null,
     val fileCount: Int = 0,
     val currentFileIndex: Int = 0,
     val totalBytes: Long = 0,
     val transferredBytes: Long = 0,
+    val currentFileTotalBytes: Long = 0,
+    val currentFileTransferredBytes: Long = 0,
     val bytesPerSecond: Long = 0,
     val remainingSeconds: Long? = null,
     val error: String? = null
 ) {
+    // FM Plus Ultra, 2026-10-23: Atomic moves can complete without byte totals.
     val percent: Int?
-        get() = if (totalBytes > 0) {
+        get() = if (status == FileJobProgressStatus.COMPLETED) {
+            100
+        } else if (totalBytes > 0) {
             ((transferredBytes.coerceIn(0, totalBytes) * 100) / totalBytes).toInt()
+        } else {
+            null
+        }
+
+    val currentFilePercent: Int?
+        get() = if (status == FileJobProgressStatus.COMPLETED) {
+            100
+        } else if (currentFileTotalBytes > 0) {
+            ((currentFileTransferredBytes.coerceIn(0, currentFileTotalBytes) * 100) /
+                currentFileTotalBytes).toInt()
         } else {
             null
         }
@@ -91,7 +109,10 @@ object FileJobProgressStore {
     ) {
         synchronized(entries) {
             entries[id] = Entry(
-                FileJobProgress(id, operation, FileJobProgressStatus.PREPARING),
+                FileJobProgress(
+                    id, operation, FileJobProgressStatus.PREPARING,
+                    sourceLocation = source, targetLocation = target
+                ),
                 direction,
                 source,
                 target
@@ -131,7 +152,9 @@ object FileJobProgressStore {
         fileCount: Int,
         currentFileIndex: Int,
         totalBytes: Long,
-        transferredBytes: Long
+        transferredBytes: Long,
+        currentFileTotalBytes: Long,
+        currentFileTransferredBytes: Long
     ) {
         synchronized(entries) {
             val entry = entries[id] ?: return
@@ -153,8 +176,15 @@ object FileJobProgressStore {
                     )
                 }
             }
+            val restarted = transferredBytes < entry.lastSampleBytes
+            if (restarted) {
+                entry.lastSampleBytes = transferredBytes
+                entry.lastSampleElapsedMillis = now
+                entry.lastDebugBytes = transferredBytes
+                entry.lastDebugElapsedMillis = now
+            }
             val elapsedMillis = now - entry.lastSampleElapsedMillis
-            var bytesPerSecond = if (isFirstTransferUpdate) 0 else entry.progress.bytesPerSecond
+            var bytesPerSecond = if (isFirstTransferUpdate || restarted) 0 else entry.progress.bytesPerSecond
             if (!isFirstTransferUpdate && elapsedMillis >= MINIMUM_SAMPLE_MILLIS &&
                 transferredBytes >= entry.lastSampleBytes) {
                 val sampleBytesPerSecond =
@@ -204,9 +234,19 @@ object FileJobProgressStore {
                 currentFileIndex = currentFileIndex,
                 totalBytes = totalBytes,
                 transferredBytes = transferredBytes,
+                currentFileTotalBytes = currentFileTotalBytes,
+                currentFileTransferredBytes = currentFileTransferredBytes,
                 bytesPerSecond = bytesPerSecond,
                 remainingSeconds = remainingSeconds
             )
+            publishLocked()
+        }
+    }
+
+    fun updateMoveSummary(id: Int, title: String) {
+        synchronized(entries) {
+            val entry = entries[id] ?: return
+            entry.progress = entry.progress.copy(title = title)
             publishLocked()
         }
     }
@@ -234,6 +274,13 @@ object FileJobProgressStore {
                 } else {
                     entry.progress.transferredBytes
                 },
+                currentFileTransferredBytes =
+                    if (status == FileJobProgressStatus.COMPLETED &&
+                        entry.progress.currentFileTotalBytes > 0) {
+                        entry.progress.currentFileTotalBytes
+                    } else {
+                        entry.progress.currentFileTransferredBytes
+                    },
                 remainingSeconds = if (status == FileJobProgressStatus.COMPLETED) 0 else null,
                 error = error
             )

@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2020 Hai Zhang <dreaming.in.code.zh@gmail.com>
  * All Rights Reserved.
+ * Modified 2026-10-04 for FM Plus Ultra.
+ * Modified 2026-12-13 for FM Plus Ultra.
  */
 
 package me.zhanghai.android.files.provider.smb.client
@@ -9,6 +11,8 @@ import android.os.SystemClock
 import android.util.Log
 import com.hierynomus.mserref.NtStatus
 import com.hierynomus.msfscc.fileinformation.FileStandardInformation
+import com.hierynomus.mssmb2.messages.SMB2WriteResponse
+import com.hierynomus.smbj.io.ArrayByteChunkProvider
 import com.hierynomus.mssmb2.SMBApiException
 import com.hierynomus.smbj.common.SMBRuntimeException
 import com.hierynomus.smbj.share.File
@@ -28,6 +32,7 @@ import java.util.ArrayDeque
 import java.util.concurrent.CancellationException
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Future
+import java.util.concurrent.TimeoutException
 
 class FileByteChannel(
     private val file: File,
@@ -42,6 +47,7 @@ class FileByteChannel(
     readBufferSize = READ_BUFFER_SIZE,
     initialReadSizeHint = initialReadSizeHint
 ) {
+    private var closedForReadTimeout = false
     private val pendingWrites = ArrayDeque<PendingWrite>()
 
     @Throws(IOException::class)
@@ -52,6 +58,8 @@ class FileByteChannel(
             FileAccessor.readAsync(file, position, size)
         } catch (e: SMBRuntimeException) {
             throw e.toIOException()
+        } catch (e: IllegalStateException) {
+            throw e.toTransportIOException()
         }
             .map(
                 { response ->
@@ -78,31 +86,46 @@ class FileByteChannel(
                     val length = data.size.coerceAtMost(size)
                     ByteBuffer.wrap(data, 0, length)
                 }, { e ->
-                    ExecutionException(SMBRuntimeException(e).toIOException())
+                    // SMBJ can wrap its timed wait in ExecutionException and SMBRuntimeException.
+                    e.findCauseByClass<TimeoutException>() ?: ExecutionException(SMBRuntimeException(e).toIOException())
                 }
             )
     }
 
+    override fun onReadTimedOut(position: Long, timeoutMillis: Long) {
+        Log.w(
+            SMB_IO_TAG,
+            "READ_TIMEOUT offset=$position timeoutMs=$timeoutMillis; closing stalled connection"
+        )
+        try {
+            file.diskShare.treeConnect.session.connection.close(true)
+            closedForReadTimeout = true
+        } catch (_: IOException) {
+        }
+    }
+
     @Throws(IOException::class)
     override fun onWrite(position: Long, source: ByteBuffer) {
-        if (pendingWrites.size >= WRITE_PIPELINE_DEPTH) {
-            awaitFirstPendingWrite()
-        }
-
-        // The caller reuses its transfer buffer as soon as this method returns, so retain an
-        // immutable copy until SMBJ has completed the asynchronous request.
+        // The caller can reuse its buffer immediately. SMBJ splits this immutable copy
+        // to fit the server's negotiated write size and available credits.
         val size = source.remaining()
         val bytes = ByteArray(size)
         source.duplicate().get(bytes)
-        val future = try {
-            file.writeAsync(bytes, position, 0, size)
-        } catch (e: SMBRuntimeException) {
-            throw e.toIOException()
+        val chunks = ArrayByteChunkProvider(bytes, position)
+        while (chunks.isAvailable) {
+            if (pendingWrites.size >= WRITE_PIPELINE_DEPTH) awaitFirstPendingWrite()
+            val offset = chunks.offset
+            val future = try {
+                FileAccessor.writeAsync(file, chunks)
+            } catch (e: SMBRuntimeException) {
+                throw e.toIOException()
+            } catch (e: IllegalStateException) {
+                throw e.toTransportIOException()
+            }
+            val count = chunks.lastWriteSize
+            pendingWrites += PendingWrite(offset, count, SystemClock.elapsedRealtime(), future)
+            logRequestState("WRITE_SUBMIT", offset, count, pendingWrites.size)
         }
-        pendingWrites += PendingWrite(
-            position, size.toLong(), SystemClock.elapsedRealtime(), future
-        )
-        logRequestState("WRITE_SUBMIT", position, size, pendingWrites.size)
         source.position(source.position() + size)
     }
 
@@ -113,6 +136,8 @@ class FileByteChannel(
             file.setLength(size)
         } catch (e: SMBRuntimeException) {
             throw e.toIOException()
+        } catch (e: IllegalStateException) {
+            throw e.toTransportIOException()
         }
     }
 
@@ -123,6 +148,8 @@ class FileByteChannel(
             file.getFileInformation(FileStandardInformation::class.java).endOfFile
         } catch (e: SMBRuntimeException) {
             throw e.toIOException()
+        } catch (e: IllegalStateException) {
+            throw e.toTransportIOException()
         }
 
     @Throws(IOException::class)
@@ -132,7 +159,18 @@ class FileByteChannel(
             file.flush()
         } catch (e: SMBRuntimeException) {
             throw e.toIOException()
+        } catch (e: IllegalStateException) {
+            throw e.toTransportIOException()
         }
+    }
+
+    private fun IllegalStateException.toTransportIOException(): IOException {
+        if (message != TRANSPORT_NOT_CONNECTED_MESSAGE) {
+            throw this
+        }
+        // Async SMBJ submission can throw directly, outside its usual SMBRuntimeException.
+        // Proxy callbacks must receive an I/O error rather than lose their handler thread.
+        return IOException(this)
     }
 
     private fun SMBRuntimeException.toIOException(): IOException =
@@ -151,6 +189,7 @@ class FileByteChannel(
 
     @Throws(IOException::class)
     override fun onClose() {
+        if (closedForReadTimeout && pendingWrites.isEmpty()) return
         var exception: IOException? = null
         try {
             awaitPendingWrites()
@@ -170,6 +209,9 @@ class FileByteChannel(
             } else {
                 exception.addSuppressed(closeException)
             }
+        } catch (e: IllegalStateException) {
+            val closeException = e.toTransportIOException()
+            if (exception == null) exception = closeException else exception.addSuppressed(closeException)
         }
         exception?.let { throw it }
     }
@@ -194,10 +236,14 @@ class FileByteChannel(
     @Throws(IOException::class)
     private fun awaitFirstPendingWrite() {
         val pendingWrite = pendingWrites.removeFirst()
-        val bytesWritten = try {
+        val response = try {
             pendingWrite.future.get()
+        } catch (e: SMBRuntimeException) {
+            throw e.toIOException()
         } catch (e: CancellationException) {
             throw InterruptedIOException().apply { initCause(e) }
+        } catch (e: IllegalStateException) {
+            throw e.toTransportIOException()
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
             throw InterruptedIOException().apply { initCause(e) }
@@ -205,13 +251,17 @@ class FileByteChannel(
             val cause = e.cause ?: e
             throw if (cause is SMBRuntimeException) cause.toIOException() else IOException(cause)
         }
+        if (response.header.statusCode != NtStatus.STATUS_SUCCESS.value) {
+            throw SMBApiException(response.header, "SMB write failed at offset ${pendingWrite.position}").toIOException()
+        }
+        val bytesWritten = response.bytesWritten
         if (bytesWritten != pendingWrite.size) {
             throw IOException("Incomplete SMB write: $bytesWritten of ${pendingWrite.size} bytes")
         }
         logRequestState(
             "WRITE_COMPLETE",
             pendingWrite.position,
-            pendingWrite.size.toInt(),
+            pendingWrite.size,
             pendingWrites.size,
             SystemClock.elapsedRealtime() - pendingWrite.submittedElapsedMillis
         )
@@ -224,7 +274,8 @@ class FileByteChannel(
         inFlight: Int,
         requestAgeMillis: Long? = null
     ) {
-        if (!BuildConfig.DEBUG || position % REQUEST_LOG_INTERVAL != 0L) {
+        if (!BuildConfig.DEBUG || position % REQUEST_LOG_INTERVAL != 0L &&
+            (requestAgeMillis == null || requestAgeMillis < SLOW_REQUEST_LOG_MILLIS)) {
             return
         }
         Log.i(
@@ -239,9 +290,9 @@ class FileByteChannel(
 
     private data class PendingWrite(
         val position: Long,
-        val size: Long,
+        val size: Int,
         val submittedElapsedMillis: Long,
-        val future: Future<Long>
+        val future: Future<SMB2WriteResponse>
     )
 
     companion object {
@@ -253,8 +304,10 @@ class FileByteChannel(
         // 6 MiB backlog; the maximum retained write data is only 1 MiB.
         private const val WRITE_PIPELINE_DEPTH = 4
         private const val IO_CONFIGURATION =
-            "async/native/read:256k-x8-size-aware/write:256k-x4"
+            "direct/native/read:256k-x8-size-aware/write:256k-x4"
         private const val REQUEST_LOG_INTERVAL = 64L * 1024 * 1024
+        private const val SLOW_REQUEST_LOG_MILLIS = 1_000L
+        private const val TRANSPORT_NOT_CONNECTED_MESSAGE = "Transport is not connected"
         private const val SMB_IO_TAG = "FMPU.SmbIo"
     }
 }

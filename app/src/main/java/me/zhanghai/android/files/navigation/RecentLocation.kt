@@ -1,6 +1,7 @@
 /*
  * Copyright (c) 2026 Vincent Frosceno
  *
+ * Modified 2026-12-13 for FM Plus Ultra.
  * This file is part of FM Plus Ultra, a GPLv3 derivative of Material Files.
  */
 
@@ -28,6 +29,7 @@ object RecentLocations {
             return
         }
         val locations = Settings.RECENT_LOCATIONS.valueCompat.toMutableList()
+        if (locations.firstOrNull()?.path == path) return
         locations.removeAll {
             val existingSource = findRecentLocationSource(it.path)
             existingSource == null || existingSource.id == source.id
@@ -37,6 +39,12 @@ object RecentLocations {
             locations.subList(RECENT_LOCATION_COUNT_MAX, locations.size).clear()
         }
         Settings.RECENT_LOCATIONS.putValue(locations)
+    }
+
+    fun removeDirectory(path: Path) {
+        val locations = Settings.RECENT_LOCATIONS.valueCompat
+        val remaining = locations.filterNot { it.path.startsWith(path) }
+        if (remaining.size != locations.size) Settings.RECENT_LOCATIONS.putValue(remaining)
     }
 
     private const val RECENT_LOCATION_COUNT_MAX = 5

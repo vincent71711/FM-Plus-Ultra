@@ -1,6 +1,7 @@
 /*
  * Copyright (c) 2019 Hai Zhang <dreaming.in.code.zh@gmail.com>
  * All Rights Reserved.
+ * Modified 2026-12-13 for FM Plus Ultra.
  */
 
 package me.zhanghai.android.files.provider.smb
@@ -63,17 +64,20 @@ internal class SmbWatchService : AbstractWatchService<SmbWatchKey>() {
     }
 
     private fun removeNotifier(notifier: Notifier) {
-        synchronized(notifiers) { notifiers -= notifier.key.watchable() }
+        synchronized(notifiers) {
+            val path = notifier.key.watchable()
+            if (notifiers[path] === notifier) notifiers.remove(path)
+        }
     }
 
     override fun cancel(key: SmbWatchKey) {
-        val notifier = synchronized(notifiers) { notifiers.remove(key.watchable())!! }
+        val notifier = synchronized(notifiers) {
+            notifiers[key.watchable()]?.takeIf { it.key === key }?.also { notifiers.remove(key.watchable()) }
+        } ?: return
+        // WatchKey.cancel holds the key monitor. The worker needs it to invalidate its
+        // key on exit, so cancellation cannot join that worker here.
+        key.setInvalid()
         notifier.interrupt()
-        try {
-            notifier.join()
-        } catch (e: InterruptedException) {
-            e.printStackTrace()
-        }
     }
 
     @Throws(IOException::class)
@@ -116,7 +120,12 @@ internal class SmbWatchService : AbstractWatchService<SmbWatchKey>() {
             isDaemon = true
             try {
                 directory = Client.openDirectoryForChangeNotification(path)
-                future = Client.requestDirectoryChangeNotification(directory, COMPLETION_FILTER)
+                try {
+                    future = Client.requestDirectoryChangeNotification(directory, COMPLETION_FILTER)
+                } catch (e: Exception) {
+                    directory.closeSafe()
+                    throw e
+                }
             } catch (e: ClientException) {
                 throw e.toFileSystemException(path.toString())
             }

@@ -173,7 +173,9 @@ private abstract class PathItem(val path: Path) : NavigationItem() {
     }
 
     override fun onHomeClick(listener: Listener) {
-        listener.launchIntent(FileListActivity.createViewIntent(path))
+        listener.launchIntent(
+            FileListActivity.createViewIntent(path).putExtra(FileListActivity.EXTRA_FROM_HOME, true)
+        )
     }
 }
 
@@ -359,9 +361,10 @@ private val standardDirectoryItems: List<NavigationItem>
             .filter { it.isEnabled }
             .map { StandardDirectoryItem(it) }
 
+// Modified 2026-10-04: Standard folders are shortcuts within primary storage, not breadcrumb/Back boundaries.
 private class StandardDirectoryItem(
     private val standardDirectory: StandardDirectory
-) : PathItem(Paths.get(getExternalStorageDirectory(standardDirectory.relativePath))), NavigationRoot {
+) : PathItem(Paths.get(getExternalStorageDirectory(standardDirectory.relativePath))) {
     override val showOnHome: Boolean = true
     init {
         require(standardDirectory.isEnabled)
@@ -409,7 +412,6 @@ private class StandardDirectoryItem(
         )
     }
 
-    override fun getName(context: Context): String = getTitle(context)
 
     override fun onLongClick(listener: Listener): Boolean {
         listener.launchIntent(StandardDirectoryListActivity::class.createIntent())

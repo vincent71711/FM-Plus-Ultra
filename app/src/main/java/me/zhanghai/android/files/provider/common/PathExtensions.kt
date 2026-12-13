@@ -1,11 +1,15 @@
 /*
  * Copyright (c) 2020 Hai Zhang <dreaming.in.code.zh@gmail.com>
  * All Rights Reserved.
+ * Modified 2026-12-13 for FM Plus Ultra.
  */
 
 package me.zhanghai.android.files.provider.common
 
 import java8.nio.channels.SeekableByteChannel
+import java8.nio.file.AtomicMoveNotSupportedException
+import java8.nio.file.FileAlreadyExistsException
+import java8.nio.file.StandardCopyOption
 import java8.nio.file.AccessMode
 import java8.nio.file.CopyOption
 import java8.nio.file.DirectoryStream
@@ -24,6 +28,9 @@ import java8.nio.file.attribute.FileTime
 import java8.nio.file.attribute.GroupPrincipal
 import java8.nio.file.attribute.UserPrincipal
 import java8.nio.file.spi.FileSystemProvider
+import me.zhanghai.android.files.provider.linux.isLinuxPath
+import me.zhanghai.android.files.provider.smb.isSmbPath
+import java.util.UUID
 import java.io.BufferedReader
 import java.io.BufferedWriter
 import java.io.IOException
@@ -46,11 +53,51 @@ fun Path.checkAccess(vararg modes: AccessMode) {
 // Can handle ProgressCopyOption.
 @Throws(IOException::class)
 fun Path.copyTo(target: Path, vararg options: CopyOption) {
+    if (shouldStageReplacement(target, options)) {
+        if (provider == target.provider && target.exists(LinkOption.NOFOLLOW_LINKS) && isSameFile(target)) {
+            // Preserve the provider's same-file no-op and progress callback.
+            provider.copy(this, target, *options)
+            return
+        }
+        val temporary = target.resolveSibling(".fmpu-${UUID.randomUUID()}.tmp")
+        val newFileOptions = options.filterNot { it == StandardCopyOption.REPLACE_EXISTING }.toTypedArray()
+        // CREATE_NEW in the copy path reserves the sibling. A collision belongs to somebody else.
+        try {
+            copyTo(temporary, *newFileOptions)
+        } catch (e: FileAlreadyExistsException) {
+            throw e
+        } catch (e: Exception) {
+            temporary.cleanUpFailedCopy(e)
+            throw e
+        }
+        try {
+            temporary.moveTo(target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } catch (e: Exception) {
+            temporary.cleanUpFailedCopy(e)
+            throw e
+        }
+        return
+    }
     val provider = provider
     if (provider == target.provider) {
         provider.copy(this, target, *options)
     } else {
         ForeignCopyMove.copy(this, target, *options)
+    }
+}
+
+private fun Path.shouldStageReplacement(target: Path, options: Array<out CopyOption>): Boolean {
+    if (StandardCopyOption.REPLACE_EXISTING !in options || StandardCopyOption.ATOMIC_MOVE in options ||
+        !(target.isLinuxPath || target.isSmbPath)) return false
+    val links = if (LinkOption.NOFOLLOW_LINKS in options) arrayOf(LinkOption.NOFOLLOW_LINKS) else emptyArray()
+    return readAttributes(BasicFileAttributes::class.java, *links).isRegularFile
+}
+
+internal fun Path.cleanUpFailedCopy(error: Exception) {
+    try {
+        deleteIfExists()
+    } catch (cleanup: Exception) {
+        error.addSuppressed(cleanup)
     }
 }
 
@@ -115,6 +162,14 @@ fun Path.getOwner(vararg options: LinkOption): UserPrincipal = Files.getOwner(th
 fun Path.moveTo(target: Path, vararg options: CopyOption) {
     val provider = provider
     if (provider == target.provider) {
+        if (shouldStageReplacement(target, options)) {
+            try {
+                provider.move(this, target, *options, StandardCopyOption.ATOMIC_MOVE)
+            } catch (_: AtomicMoveNotSupportedException) {
+                ForeignCopyMove.move(this, target, *options)
+            }
+            return
+        }
         provider.move(this, target, *options)
     } else {
         ForeignCopyMove.move(this, target, *options)

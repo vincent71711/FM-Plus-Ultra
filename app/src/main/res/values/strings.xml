@@ -827,9 +827,21 @@
     <string name="file_job_progress_transferring">Transfer in progress</string>
     <string name="file_job_progress_cancelling">Cancelling…</string>
     <string name="file_job_progress_completed">Transfer complete</string>
+    <!-- FM Plus Ultra, 2026-10-23: Atomic moves do not require a byte scan. -->
+    <plurals name="file_job_progress_moved_items">
+        <item quantity="one">Moved %1$d item</item>
+        <item quantity="other">Moved %1$d items</item>
+    </plurals>
     <string name="file_job_progress_cancelled">Transfer cancelled</string>
     <string name="file_job_progress_failed">Transfer failed</string>
     <string name="file_job_progress_no_active">No active transfer</string>
+    <plurals name="file_job_progress_source_items">
+        <item quantity="one">%1$s · %2$d selected item</item>
+        <item quantity="other">%1$s · %2$d selected items</item>
+    </plurals>
+    <string name="file_job_progress_current_file">Current file · %1$d of %2$d</string>
+    <string name="file_job_progress_current_file_size">%1$d%% · %2$s of %3$s</string>
+    <string name="file_job_progress_overall">Overall</string>
     <string name="file_job_progress_percent">%1$d%%</string>
     <string name="file_job_progress_size">%1$s of %2$s</string>
     <string name="file_job_progress_speed">%1$s/s</string>
@@ -839,4 +851,6 @@
     <string name="file_job_progress_duration_seconds">%1$ds</string>
     <string name="file_job_progress_open_details">Open transfer details</string>
     <string name="file_job_progress_compact">%1$s  •  %2$s  •  %3$s/s</string>
+    <!-- Added 2026-10-04 for FM Plus Ultra. -->
+    <string name="primary_storage_name">Internal storage</string>
 </resources>

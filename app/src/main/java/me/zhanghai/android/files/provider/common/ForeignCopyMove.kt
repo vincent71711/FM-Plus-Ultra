@@ -1,6 +1,7 @@
 /*
  * Copyright (c) 2019 Hai Zhang <dreaming.in.code.zh@gmail.com>
  * All Rights Reserved.
+ * Modified 2026-12-13 for FM Plus Ultra.
  */
 
 package me.zhanghai.android.files.provider.common
@@ -40,40 +41,18 @@ internal object ForeignCopyMove {
         }
         when {
             sourceAttributes.isRegularFile -> {
-                if (copyOptions.replaceExisting) {
-                    target.deleteIfExists()
-                }
-                val openOptions = if (copyOptions.noFollowLinks) {
-                    arrayOf(LinkOption.NOFOLLOW_LINKS)
-                } else {
-                    emptyArray()
-                }
-                source.newInputStream(*openOptions).use { inputStream ->
-                    val outputStream = target.newOutputStream(
-                        StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE
-                    )
-                    var successful = false
-                    try {
-                        inputStream.copyTo(
-                            outputStream, copyOptions.progressIntervalMillis,
-                            copyOptions.progressListener
-                        )
-                        successful = true
-                    } finally {
-                        try {
-                            outputStream.close()
-                        } finally {
-                            if (!successful) {
-                                try {
-                                    target.deleteIfExists()
-                                } catch (e: IOException) {
-                                    e.printStackTrace()
-                                } catch (e: UnsupportedOperationException) {
-                                    e.printStackTrace()
-                                }
-                            }
+                var created = false
+                try {
+                    source.newInputStream(*linkOptions).use { input ->
+                        if (copyOptions.replaceExisting) target.deleteIfExists()
+                        target.newOutputStream(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE).use { output ->
+                            created = true
+                            input.copyTo(output, copyOptions.progressIntervalMillis, copyOptions.progressListener)
                         }
                     }
+                } catch (error: Exception) {
+                    if (created) target.cleanUpFailedCopy(error)
+                    throw error
                 }
             }
             sourceAttributes.isDirectory -> {
@@ -140,11 +119,11 @@ internal object ForeignCopyMove {
                 copyOptions.progressListener
             ).toArray()
         }
-        copy(source, target, *optionsForCopy)
+        source.copyTo(target, *optionsForCopy)
         try {
             source.delete()
         } catch (e: IOException) {
-            if (e !is NoSuchFileException) {
+            if (e !is NoSuchFileException && !copyOptions.replaceExisting) {
                 try {
                     target.delete()
                 } catch (e2: IOException) {
@@ -155,6 +134,7 @@ internal object ForeignCopyMove {
             }
             throw e
         } catch (e: UnsupportedOperationException) {
+            if (copyOptions.replaceExisting) throw e
             try {
                 target.delete()
             } catch (e2: IOException) {

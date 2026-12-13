@@ -1,6 +1,7 @@
 /*
  * Copyright (c) 2018 Hai Zhang <dreaming.in.code.zh@gmail.com>
  * All Rights Reserved.
+ * Modified 2026-12-13 for FM Plus Ultra.
  */
 
 package me.zhanghai.android.files.filelist
@@ -17,6 +18,10 @@ class TrailLiveData : LiveData<TrailData>() {
             return
         }
         value = oldTrailData.navigateTo(lastState, path)
+    }
+
+    fun restore(trail: TrailData) {
+        value = trail
     }
 
     fun resetTo(path: Path) {

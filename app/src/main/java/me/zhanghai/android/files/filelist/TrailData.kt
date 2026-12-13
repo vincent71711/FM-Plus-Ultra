@@ -1,6 +1,7 @@
 /*
  * Copyright (c) 2018 Hai Zhang <dreaming.in.code.zh@gmail.com>
  * All Rights Reserved.
+ * Modified 2026-12-13 for FM Plus Ultra.
  */
 
 package me.zhanghai.android.files.filelist
@@ -39,6 +40,19 @@ class TrailData private constructor(
             }
         }
         return TrailData(newTrail, newStates, newIndex)
+    }
+
+    fun withoutDirectory(path: Path): TrailData? {
+        val index = trail.indexOf(path)
+        if (index < 0) return this
+        if (index == 0) return null
+        return TrailData(
+            trail.take(index), states.take(index).toMutableList(), minOf(currentIndex, index - 1)
+        )
+    }
+
+    fun rememberState(state: Parcelable) {
+        states[currentIndex] = state
     }
 
     fun navigateUp(): TrailData? {

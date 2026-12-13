@@ -1,7 +1,8 @@
 /*
  * Copyright (c) 2018 Hai Zhang <dreaming.in.code.zh@gmail.com>
  * All Rights Reserved.
- * Modified 2026-08-20 for FM Plus Ultra.
+ * Modified 2026-12-13 for FM Plus Ultra folder history.
+ * Modified 2026-10-04 for FM Plus Ultra.
  */
 
 package me.zhanghai.android.files.filelist
@@ -11,17 +12,36 @@ import androidx.lifecycle.LiveData
 import androidx.lifecycle.MediatorLiveData
 import androidx.lifecycle.MutableLiveData
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.distinctUntilChanged
 import androidx.lifecycle.map
+import androidx.lifecycle.viewModelScope
+import java8.nio.file.DirectoryIteratorException
+import java8.nio.file.NoSuchFileException
+import java8.nio.file.NotDirectoryException
 import java8.nio.file.Path
+import java8.nio.file.attribute.BasicFileAttributes
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import me.zhanghai.android.files.file.FileItem
 import me.zhanghai.android.files.filelist.FileSortOptions.By
 import me.zhanghai.android.files.filelist.FileSortOptions.Order
+import me.zhanghai.android.files.navigation.RecentLocations
+import me.zhanghai.android.files.navigation.findRecentLocationSource
 import me.zhanghai.android.files.provider.archive.archiveRefresh
 import me.zhanghai.android.files.provider.archive.isArchivePath
+import me.zhanghai.android.files.provider.common.readAttributes
+import me.zhanghai.android.files.provider.smb.SmbFileAttributeView
+import me.zhanghai.android.files.provider.smb.SmbPath
+import me.zhanghai.android.files.settings.Settings
 import me.zhanghai.android.files.util.CloseableLiveData
+import me.zhanghai.android.files.util.Failure
 import me.zhanghai.android.files.util.Stateful
+import me.zhanghai.android.files.util.Success
 import me.zhanghai.android.files.util.valueCompat
 import java.io.Closeable
+import java.io.IOException
 
 // TODO: Use SavedStateHandle to save state.
 class FileListViewModel : ViewModel() {
@@ -34,19 +54,44 @@ class FileListViewModel : ViewModel() {
             }
         }
 
+    // Only an explicit Home shortcut establishes a Back-to-Home entry point.
+    var homeShortcutPath: Path? = null
+    val shouldReturnHomeOnBack: Boolean
+        get() = homeShortcutPath != null && currentPath == homeShortcutPath
+
     private val trailLiveData = TrailLiveData()
     val hasTrail: Boolean
         get() = trailLiveData.value != null
     val pendingState: Parcelable?
         get() = trailLiveData.valueCompat.pendingState
 
-    fun navigateTo(lastState: Parcelable, path: Path) = trailLiveData.navigateTo(lastState, path)
+    private var historyOrigin: TrailData? = null
+    private var historyScreen = FileListScreen.FILES
 
-    fun resetTo(path: Path) = trailLiveData.resetTo(path)
+    fun navigateTo(lastState: Parcelable, path: Path) {
+        val trail = trailLiveData.value
+        historyOrigin = trail?.takeIf {
+            path in it.trail ||
+                Settings.RECENT_LOCATIONS.valueCompat.any { recent -> recent.path == path }
+        }?.also { it.rememberState(lastState) }
+        historyScreen = screen
+        trailLiveData.navigateTo(lastState, path)
+        if (trail?.currentPath == path) _fileListLiveData.reload()
+    }
 
-    fun navigateUp(): Boolean = trailLiveData.navigateUp()
+    fun resetTo(path: Path) {
+        historyOrigin = null
+        val samePath = trailLiveData.value?.currentPath == path
+        trailLiveData.resetTo(path)
+        if (samePath) _fileListLiveData.reload()
+    }
 
-    val currentPathLiveData = trailLiveData.map { it.currentPath }
+    fun navigateUp(): Boolean {
+        historyOrigin = null
+        return trailLiveData.navigateUp()
+    }
+
+    val currentPathLiveData = trailLiveData.map { it.currentPath }.distinctUntilChanged()
     val currentPath: Path
         get() = currentPathLiveData.valueCompat
 
@@ -256,10 +301,11 @@ class FileListViewModel : ViewModel() {
         private val _pasteStateLiveData = MutableLiveData(PasteState())
     }
 
-    private class FileListSwitchMapLiveData(
+    private inner class FileListSwitchMapLiveData(
         private val pathLiveData: LiveData<Path>,
         private val searchStateLiveData: LiveData<SearchState>
     ) : MediatorLiveData<Stateful<List<FileItem>>>(), Closeable {
+        private var historyCheck: Job? = null
         private var liveData: CloseableLiveData<Stateful<List<FileItem>>>? = null
 
         init {
@@ -268,6 +314,7 @@ class FileListViewModel : ViewModel() {
         }
 
         private fun updateSource() {
+            historyCheck?.cancel()
             liveData?.let {
                 removeSource(it)
                 it.close()
@@ -280,7 +327,57 @@ class FileListViewModel : ViewModel() {
                 FileListLiveData(path)
             }
             this.liveData = liveData
-            addSource(liveData) { value = it }
+            var recordOnSuccess = !searchState.isSearching
+            addSource(liveData) { result ->
+                historyCheck?.cancel()
+                if (!searchState.isSearching) {
+                    val origin = historyOrigin
+                    if (result is Failure && origin != null &&
+                        (result.throwable is IOException || result.throwable is DirectoryIteratorException)) {
+                        recoverHistory(path, origin, result)
+                        return@addSource
+                    }
+                    if (result is Success) {
+                        historyOrigin = null
+                        if (recordOnSuccess) {
+                            RecentLocations.record(path)
+                            recordOnSuccess = false
+                        }
+                        checkForwardDirectory(result.value)
+                    }
+                }
+                value = result
+            }
+        }
+
+        private fun recoverHistory(path: Path, origin: TrailData, failure: Failure<List<FileItem>>) {
+            historyCheck = viewModelScope.launch {
+                val missing = confirmMissingDirectory(path)
+                if (historyOrigin !== origin || trailLiveData.value?.currentPath != path) return@launch
+                val restored = missing?.let { origin.withoutDirectory(it) }
+                if (missing == null || restored == null || restored.currentPath == path) {
+                    value = failure
+                    return@launch
+                }
+                RecentLocations.removeDirectory(missing)
+                historyOrigin = null
+                if (historyScreen == FileListScreen.HOME) screen = historyScreen
+                trailLiveData.restore(restored)
+            }
+        }
+
+        private fun checkForwardDirectory(files: List<FileItem>) {
+            val trail = trailLiveData.valueCompat
+            val next = trail.trail.getOrNull(trail.currentIndex + 1) ?: return
+            if (next.parent != trail.currentPath ||
+                files.any { it.path == next && it.attributes.isDirectory }) return
+            // A listing can omit children whose metadata failed to load. Confirm before pruning.
+            historyCheck = viewModelScope.launch {
+                if (confirmMissingDirectory(next) == next && trailLiveData.value === trail) {
+                    RecentLocations.removeDirectory(next)
+                    trail.withoutDirectory(next)?.let(trailLiveData::restore)
+                }
+            }
         }
 
         fun reload() {
@@ -291,6 +388,7 @@ class FileListViewModel : ViewModel() {
         }
 
         override fun close() {
+            historyCheck?.cancel()
             liveData?.let {
                 removeSource(it)
                 it.close()
@@ -304,4 +402,35 @@ class FileListViewModel : ViewModel() {
 enum class FileListScreen {
     HOME,
     FILES
+}
+
+// Some providers report a disconnected share as missing. Require a reachable ancestor
+// within the same storage before dropping any history, and keep permission failures retryable.
+private suspend fun confirmMissingDirectory(path: Path): Path? {
+    val root = findRecentLocationSource(path)?.path ?: path.root ?: return null
+    return withContext(Dispatchers.IO) { findMissingDirectory(path, root) }
+}
+
+private fun findMissingDirectory(path: Path, root: Path): Path? {
+    var candidate = path
+    var missing: Path? = null
+    while (true) {
+        try {
+            val attributes = if (candidate is SmbPath) {
+                SmbFileAttributeView(candidate, noFollowLinks = false).readAttributes(useListingCache = false)
+            } else {
+                candidate.readAttributes(BasicFileAttributes::class.java)
+            }
+            return if (attributes.isDirectory) missing else candidate.takeUnless { it == root }
+        } catch (e: IOException) {
+            if (e !is NoSuchFileException && e !is NotDirectoryException) return null
+        } catch (_: SecurityException) {
+            return null
+        } catch (_: UnsupportedOperationException) {
+            return null
+        }
+        if (candidate == root) return null
+        missing = candidate
+        candidate = candidate.parent ?: return null
+    }
 }

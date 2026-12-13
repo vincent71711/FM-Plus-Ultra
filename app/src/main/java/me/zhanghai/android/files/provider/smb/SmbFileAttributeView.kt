@@ -1,6 +1,7 @@
 /*
  * Copyright (c) 2020 Hai Zhang <dreaming.in.code.zh@gmail.com>
  * All Rights Reserved.
+ * Modified 2026-12-13 for FM Plus Ultra.
  */
 
 package me.zhanghai.android.files.provider.smb
@@ -23,9 +24,11 @@ internal class SmbFileAttributeView(
     override fun name(): String = NAME
 
     @Throws(IOException::class)
-    override fun readAttributes(): BasicFileAttributes {
+    override fun readAttributes(): BasicFileAttributes = readAttributes(useListingCache = true)
+
+    fun readAttributes(useListingCache: Boolean): BasicFileAttributes {
         val pathInformation = try {
-            Client.getPathInformation(path, noFollowLinks)
+            Client.getPathInformation(path, noFollowLinks, useListingCache)
         } catch (e: ClientException) {
             throw e.toFileSystemException(path.toString())
         }

@@ -91,6 +91,8 @@ class FileListActivity : AppActivity() {
     }
 
     companion object {
+        const val EXTRA_FROM_HOME = "me.zhanghai.android.files.extra.FROM_HOME"
+
         private const val EXIT_CONFIRMATION_WINDOW_MILLIS = 2500L
 
         fun createHomeIntent(): Intent =

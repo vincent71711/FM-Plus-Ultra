@@ -1,7 +1,8 @@
 /*
  * Copyright (c) 2020 Hai Zhang <dreaming.in.code.zh@gmail.com>
  * All Rights Reserved.
- * Modified 2026-08-20 for FM Plus Ultra.
+ * Modified 2026-12-13 for FM Plus Ultra.
+ * Modified 2026-10-04 for FM Plus Ultra.
  */
 
 package me.zhanghai.android.files.provider.smb.client
@@ -40,7 +41,7 @@ import com.hierynomus.smbj.share.DiskShare
 import com.hierynomus.smbj.share.PipeShare
 import com.hierynomus.smbj.share.PrinterShare
 import com.hierynomus.smbj.share.Share
-import com.hierynomus.smbj.transport.tcp.async.AsyncDirectTcpTransportFactory
+import com.hierynomus.smbj.transport.tcp.direct.DirectTcpTransportFactory
 import com.rapid7.client.dcerpc.mssrvs.ServerService
 import com.rapid7.client.dcerpc.transport.SMBTransportFactories
 import java8.nio.channels.SeekableByteChannel
@@ -68,9 +69,9 @@ object Client {
         SmbConfig.builder()
             .withNegotiatedBufferSize()
             .withSecurityProvider(AndroidSecurityProvider())
-            // Keep socket output off the transfer producer. The file channel strictly bounds its
-            // request queue, avoiding the memory pressure seen with the earlier 6 MiB backlog.
-            .withTransportLayerFactory(AsyncDirectTcpTransportFactory())
+            // The async socket transport can throw on its own completion thread after a disconnect.
+            // The direct transport still supports our bounded SMB read/write futures.
+            .withTransportLayerFactory(DirectTcpTransportFactory())
             .build()
     )
 
@@ -179,6 +180,13 @@ object Client {
             openDirectoryIteratorOnce(path, session)
         } catch (e: ClientException) {
             if (!e.isRetryableTransportFailure) {
+                throw e
+            }
+            invalidateSession(path.authority, session)
+            openDirectoryIteratorOnce(path, getSession(path.authority))
+        } catch (e: IllegalStateException) {
+            val clientException = ClientException(e)
+            if (!clientException.isRetryableTransportFailure) {
                 throw e
             }
             invalidateSession(path.authority, session)
@@ -505,9 +513,11 @@ object Client {
                         } else {
                             val sourceInputStream = FileByteChannel(sourceFile, false)
                                 .newInputStream()
-                            val targetOutputStream = FileByteChannel(targetFile, false)
-                                .newOutputStream()
-                            sourceInputStream.copyTo(targetOutputStream, intervalMillis, listener)
+                            val targetChannel = FileByteChannel(targetFile, false)
+                            sourceInputStream.copyTo(targetChannel.newOutputStream(), intervalMillis, listener)
+                            // Raw SMB handles are owned by the outer use blocks. Drain the final
+                            // queued write acknowledgements before those handles are closed.
+                            targetChannel.force(false)
                         }
                         successful = true
                     } finally {
@@ -529,7 +539,7 @@ object Client {
     // @see https://gitlab.com/samba-team/devel/samba/-/blob/master/source3/libsmb/cli_smb2_fnum.c
     //      cli_smb2_rename
     @Throws(ClientException::class)
-    fun rename(path: Path, newPath: Path) {
+    fun rename(path: Path, newPath: Path, replaceExisting: Boolean) {
         val sharePath = path.sharePath ?: throw ClientException("$path does not have a share path")
         val newSharePath = newPath.sharePath
             ?: throw ClientException("$newPath does not have a share path")
@@ -553,7 +563,7 @@ object Client {
             throw ClientException(e)
         }
         try {
-            diskEntry.use { it.rename(newSharePath.path, true) }
+            diskEntry.use { it.rename(newSharePath.path, replaceExisting) }
         } catch (e: SMBRuntimeException) {
             throw ClientException(e)
         }
@@ -562,7 +572,7 @@ object Client {
     }
 
     @Throws(ClientException::class)
-    fun getPathInformation(path: Path, openReparsePoint: Boolean): PathInformation {
+    fun getPathInformation(path: Path, openReparsePoint: Boolean, useListingCache: Boolean = true): PathInformation {
         val sharePath = path.sharePath ?: throw ClientException("$path does not have a share path")
         val session = getSession(path.authority)
         if (sharePath.path.isEmpty()) {
@@ -586,11 +596,11 @@ object Client {
             }
         } else {
             synchronized(directoryFileInformationCache) {
-                directoryFileInformationCache[path]?.let {
+                directoryFileInformationCache.remove(path)?.takeIf { useListingCache }?.let {
                     if (openReparsePoint || !it.fileAttributes.hasBits(
                             FileAttributes.FILE_ATTRIBUTE_REPARSE_POINT.value
                         )) {
-                        return it.also { directoryFileInformationCache -= path }
+                        return it
                     }
                 }
             }
@@ -679,13 +689,11 @@ object Client {
         val sharePath = path.sharePath ?: throw ClientException("$path does not have a share path")
         val session = getSession(path.authority)
         val share = getDiskShare(session, sharePath.name)
-        return try {
+        return smbTransportCall {
             share.openDirectory(
                 sharePath.path, enumSetOf(AccessMask.FILE_LIST_DIRECTORY), null,
                 SMB2ShareAccess.ALL, SMB2CreateDisposition.FILE_OPEN, null
             )
-        } catch (e: SMBRuntimeException) {
-            throw ClientException(e)
         }
     }
 
@@ -694,27 +702,13 @@ object Client {
         directory: Directory,
         completionFilter: Set<SMB2CompletionFilter>
     ): Future<SMB2ChangeNotifyResponse> {
-        return try {
-            directory.watchAsync(completionFilter, false)
-        } catch (e: SMBRuntimeException) {
-            throw ClientException(e)
-        }
+        return smbTransportCall { directory.watchAsync(completionFilter, false) }
     }
 
     @Throws(ClientException::class)
     private fun getSession(authority: Authority): Session {
         synchronized(sessions) {
-            var session = sessions[authority]
-            if (session != null) {
-                val connection = session.connection
-                if (connection.isConnected) {
-                    return session
-                } else {
-                    session.closeSafe()
-                    connection.closeSafe()
-                    sessions -= authority
-                }
-            }
+            sessions.getConnectedSession(authority)?.let { return it }
             val password = authenticator.getPassword(authority)
                 ?: throw ClientException("No password found for $authority")
             val hostAddress = resolveHostName(authority.host)
@@ -733,13 +727,13 @@ object Client {
             }
             val authenticationContext =
                 AuthenticationContext(authority.username, password.toCharArray(), authority.domain)
-            session = try {
-                connection.authenticate(authenticationContext)
-            } catch (e: SMBRuntimeException) {
+            val session = try {
+                smbTransportCall { connection.authenticate(authenticationContext) }
+            } catch (e: ClientException) {
                 // We need to close the connection here, otherwise future authentications reusing it
                 // will receive an exception about no available credits.
-                connection.closeSafe()
-                throw ClientException(e)
+                connection.closeForRecovery()
+                throw e
             // TODO: kotlinc: Type mismatch: inferred type is Session? but TypeVariable(V) was
             //  expected
             //}
@@ -789,11 +783,7 @@ object Client {
 
     @Throws(ClientException::class)
     private fun getShare(session: Session, shareName: String): Share {
-        return try {
-            session.connectShare(shareName)
-        } catch (e: SMBRuntimeException) {
-            throw ClientException(e)
-        }
+        return smbTransportCall { session.connectShare(shareName) }
     }
 
     @Throws(ClientException::class)

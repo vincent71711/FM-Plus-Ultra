@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2018 Hai Zhang <dreaming.in.code.zh@gmail.com>
  * All Rights Reserved.
+ * Modified 2026-12-13 for FM Plus Ultra folder history.
+ * Modified 2026-10-04 for FM Plus Ultra filename display.
  * Modified 2026-08-20 for FM Plus Ultra.
  */
 
@@ -20,7 +22,6 @@ import android.os.Handler
 import android.os.Looper
 import android.text.TextUtils
 import android.text.format.Formatter
-import android.view.HapticFeedbackConstants
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.LayoutInflater
@@ -91,7 +92,6 @@ import me.zhanghai.android.files.navigation.BookmarkDirectory
 import me.zhanghai.android.files.navigation.HomeNavigationItemListLiveData
 import me.zhanghai.android.files.navigation.NavigationFragment
 import me.zhanghai.android.files.navigation.NavigationRootMapLiveData
-import me.zhanghai.android.files.navigation.RecentLocations
 import me.zhanghai.android.files.navigation.findRecentLocationSource
 import me.zhanghai.android.files.provider.archive.createArchiveRootPath
 import me.zhanghai.android.files.provider.archive.isArchivePath
@@ -322,8 +322,7 @@ class FileListFragment : Fragment(), BreadcrumbLayout.Listener, FileListAdapter.
             }
         ).also { it.attachToRecyclerView(binding.homeRecyclerView) }
         homeDashboardAdapter.onStartDrag = { homeItemTouchHelper.startDrag(it) }
-        binding.homeEditButton.setOnClickListener { view ->
-            view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+        binding.homeEditButton.setOnClickListener {
             setHomeRearranging(!homeDashboardAdapter.isEditing)
         }
         val fastScroller = ThemedFastScroller.create(binding.recyclerView)
@@ -346,7 +345,9 @@ class FileListFragment : Fragment(), BreadcrumbLayout.Listener, FileListAdapter.
         addOnBackPressedCallback(
             object : OnBackPressedCallback(false) {
                 override fun handleOnBackPressed() {
-                    if (viewModel.canNavigateUpBreadcrumb) {
+                    if (viewModel.shouldReturnHomeOnBack) {
+                        showHome()
+                    } else if (viewModel.canNavigateUpBreadcrumb) {
                         viewModel.navigateUp()
                     } else {
                         showHome()
@@ -357,7 +358,7 @@ class FileListFragment : Fragment(), BreadcrumbLayout.Listener, FileListAdapter.
                 .also { callback ->
                     fun updateEnabled() {
                         callback.isEnabled = viewModel.screen == FileListScreen.FILES &&
-                            (viewModel.canNavigateUpBreadcrumb ||
+                            (viewModel.shouldReturnHomeOnBack || viewModel.canNavigateUpBreadcrumb ||
                                 (viewModel.pickOptions == null &&
                                     (args.intent.action == Intent.ACTION_MAIN ||
                                         requireActivity().isTaskRoot)))
@@ -432,6 +433,9 @@ class FileListFragment : Fragment(), BreadcrumbLayout.Listener, FileListAdapter.
             }
             if (path == null) {
                 path = Settings.FILE_LIST_DEFAULT_DIRECTORY.valueCompat
+            }
+            viewModel.homeShortcutPath = path.takeIf {
+                pickOptions == null && intent.getBooleanExtra(FileListActivity.EXTRA_FROM_HOME, false)
             }
             viewModel.resetTo(path)
             if (pickOptions != null) {
@@ -751,7 +755,6 @@ class FileListFragment : Fragment(), BreadcrumbLayout.Listener, FileListAdapter.
         if (viewModel.pendingRevealPath?.parent != path) {
             viewModel.pendingRevealPath = null
         }
-        RecentLocations.record(path)
         updateOverlayToolbar()
         updateBottomToolbar()
     }
@@ -912,9 +915,9 @@ class FileListFragment : Fragment(), BreadcrumbLayout.Listener, FileListAdapter.
 
     override fun navigateTo(path: Path) {
         collapseSearchView()
-        viewModel.screen = FileListScreen.FILES
         val state = layoutManager.onSaveInstanceState()
         viewModel.navigateTo(state!!, path)
+        viewModel.screen = FileListScreen.FILES
     }
 
     override fun copyPath(path: Path) {
@@ -1437,6 +1440,7 @@ class FileListFragment : Fragment(), BreadcrumbLayout.Listener, FileListAdapter.
             FileJobService.open(path, mimeType, withChooser, requireContext())
         } else {
             val intent = path.fileProviderUri.createViewIntent(mimeType)
+                .putExtra(Intent.EXTRA_TITLE, path.fileName?.toString())
                 .addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
                 .apply {
                     extraPath = path
@@ -1649,6 +1653,7 @@ class FileListFragment : Fragment(), BreadcrumbLayout.Listener, FileListAdapter.
         get() = viewModel.screen == FileListScreen.HOME
 
     override fun showHome() {
+        viewModel.homeShortcutPath = null
         if (currentPath.isRemotePath && args.intent.action == Intent.ACTION_VIEW &&
             !requireActivity().isTaskRoot) {
             startActivitySafe(FileListActivity.createHomeIntent())
@@ -1660,6 +1665,7 @@ class FileListFragment : Fragment(), BreadcrumbLayout.Listener, FileListAdapter.
     }
 
     override fun navigateToRoot(path: Path) {
+        viewModel.homeShortcutPath = null
         collapseSearchView()
         adapter.clear()
         viewModel.resetTo(path)

@@ -4,6 +4,13 @@ This file records FM Plus Ultra changes separately from inherited
 Material Files functionality. Upstream history remains available in Git and
 upstream release notes.
 
+## 0.1.0-beta.6 — Local files and SMB shares
+
+- Deleted folders now disappear from navigation history. If you tap a stale breadcrumb, the file manager returns you to the folder you were browsing.
+- If a file replacement fails or an SMB share runs out of space, the original file stays intact. Retrying shows accurate transfer progress.
+- Browsing an SMB share is more reliable after a connection drops, and stalled reads can recover when the share comes back online.
+- Opening videos from local storage or SMB shares is more reliable. Players can read the filename and embedded media details, seek, and play to the end.
+
 ## 0.1.0-beta.2 — 2026-08-20
 
 - Recover SMB directory browsing after an idle, backgrounded, or network-switched
